@@ -12,15 +12,20 @@ on the same data produce the same orders):
   every wiggle pays the pool; the only profit engine is riding the rare
   sustained 1-hour drift, wide stops so a pullback cannot shake it out.
 * Trend ride: buy with the whole cash balance only when the 60-bar return
-  is >= +50 bps, the close sits above its 30-bar EMA, and the 15-bar
-  return is not negative. Exit on a -90 bps stop vs cost, a -140 bps
+  is >= +70 bps, the close sits above its 30-bar EMA, and the 15-bar
+  return is >= +10 bps. Exit on a -120 bps stop vs cost, a -200 bps
   trailing stop from peak position value, or when the 60-bar return fades
-  below -30 bps. Five-bar cooldown after a trend exit.
+  below -60 bps. Five-bar cooldown after a trend exit. Race only: no new
+  ride opens after race bar 150.
 * Guardrail filler (race window only): the race ranks only entries with
   >= 20 filled trades. Past race bar 100/160/200 with the race trade count
   below 12/16/20, top up with minimum-size ($100) round trips (TP/SL
-  +/-12 bps, max 4 bars held). A trend position still held at race bar
-  190 with fewer than 18 trades is banked so the filler can finish.
+  +/-12 bps, max 4 bars held; never start one after race bar 232, so its
+  sell can still fill). No NEW trend entries after race bar 150 — a late
+  ride would hog the single position slot the filler needs, and 1-minute
+  momentum that late is usually a local top. A trend position still held
+  at race bar 170 with fewer than 18 trades is banked so the filler can
+  finish.
 * Windows are told apart by bar time alone (public schedule): the dev
   window ends 2026-12-01T10:00:00Z, the race runs 2026-12-02T10:15-14:15Z.
 """
@@ -41,11 +46,12 @@ MIN_NOTIONAL = 100_000_000  # $100 in quote units (1 USDC = 1_000_000 units)
 FILLER_NOTIONAL = 100_000_000
 
 # Trend ride parameters (basis points).
-TREND_RET60_MIN = 50
-TREND_RET15_MIN = 0
-TREND_SL_BPS = 90
-TREND_TRAIL_BPS = 140
-TREND_FADE_RET60 = -30
+TREND_RET60_MIN = 70
+TREND_RET15_MIN = 10
+TREND_RET240_MIN = None
+TREND_SL_BPS = 120
+TREND_TRAIL_BPS = 200
+TREND_FADE_RET60 = -60
 TREND_COOLDOWN_BARS = 5
 EMA_PERIOD = 30
 
@@ -54,8 +60,14 @@ FILLER_TP_BPS = 12
 FILLER_SL_BPS = 12
 FILLER_MAX_BARS = 4
 FILLER_CHECKPOINTS = ((100, 12), (160, 16), (200, 20))
-BANK_AT_RACE_BAR = 190
+FILLER_LAST_BAR = 232  # never start a filler buy after this race bar:
+# a buy needs its fill bar plus a sell decision plus a sell fill bar.
+BANK_AT_RACE_BAR = 170
 BANK_BELOW_TRADES = 18
+# No NEW trend entries late in the race: a ride opened after this race
+# bar would hog the single position slot the filler needs to reach 20
+# trades, and 1-minute momentum that late is usually a local top.
+TREND_RACE_LAST_ENTRY_BAR = 150
 
 MAX_SLIPPAGE_TREND = 150
 MAX_SLIPPAGE_FILLER = 100
@@ -188,13 +200,21 @@ class Bot:
             return []
 
         # 5. Flat: trend entry first (the profit engine), filler second.
+        # No new trend entries late in the race (see TREND_RACE_LAST_ENTRY_BAR).
         ret60 = self._ret(60)
         ret15 = self._ret(15)
+        ret240 = self._ret(240)
+        drift_ok = TREND_RET240_MIN is None or (
+            ret240 is not None and ret240 >= TREND_RET240_MIN
+        )
+        trend_window_open = not (in_race and self.race_bars >= TREND_RACE_LAST_ENTRY_BAR)
         if (
-            ret60 is not None
+            trend_window_open
+            and ret60 is not None
             and ret15 is not None
             and ret60 >= TREND_RET60_MIN
             and ret15 >= TREND_RET15_MIN
+            and drift_ok
             and self.ema_scaled is not None
             and close * 1000 > self.ema_scaled
             and bar_index > self.cooldown_until
@@ -207,7 +227,12 @@ class Bot:
             for checkpoint_bar, checkpoint_trades in FILLER_CHECKPOINTS:
                 if self.race_bars >= checkpoint_bar:
                     target = checkpoint_trades
-            if target and self.race_trades < target and state.cash >= FILLER_NOTIONAL:
+            if (
+                target
+                and self.race_trades < target
+                and self.race_bars <= FILLER_LAST_BAR
+                and state.cash >= FILLER_NOTIONAL
+            ):
                 return [self._buy(state, FILLER_NOTIONAL, "filler", MAX_SLIPPAGE_FILLER)]
 
         return []
